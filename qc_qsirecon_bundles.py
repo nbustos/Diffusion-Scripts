@@ -62,7 +62,8 @@ UF_TRACTS = [
     "Association_UncinateFasciculus",
 ]
 EC2_QSIRECON_DIR = Path("/Marshlab/data/COMBO/derivatives/qsirecon1.0.0")
-EC2_QSIPREP_DIR = Path("/Marshlab/data/COMBO/derivatives/qsiprep1.0.0")
+EC2_QSIPREP_BABIES_DIR = Path("/Marshlab/data/COMBO/derivatives/qsiprep1.0.0")
+EC2_QSIPREP_MOMS_DIR = Path("/MRI_Projects/marscombo/derivatives/qsiprep1.0.0")
 LOCAL_QSIRECON_DIR = Path("/Volumes/Synology/1_current_projects/COMBO_8105/5_Data/marscombo_scan_data/marscombo/derivatives/qsirecon1.0.0")
 LOCAL_QSIPREP_DIR = Path("/Volumes/Synology/1_current_projects/COMBO_8105/5_Data/marscombo_scan_data/marscombo/derivatives/qsiprep1.0.0")
 COLLECT_ALL_BUNDLES = False
@@ -681,8 +682,8 @@ def main():
     global QSIRECON_DIR, FLAT_BUNDLES_DIR, COLLECT_ALL_BUNDLES, COLLECT_TRACTS
     if args.environment == "ec2":
         QSIRECON_DIR = EC2_QSIRECON_DIR
-        MODES["mom"]["qsiprep"] = EC2_QSIPREP_DIR
-        MODES["baby"]["qsiprep"] = EC2_QSIPREP_DIR
+        MODES["mom"]["qsiprep"] = EC2_QSIPREP_MOMS_DIR
+        MODES["baby"]["qsiprep"] = EC2_QSIPREP_BABIES_DIR
     elif args.environment == "local":
         QSIRECON_DIR = LOCAL_QSIRECON_DIR
         MODES["mom"]["qsiprep"] = LOCAL_QSIPREP_DIR
@@ -693,8 +694,8 @@ def main():
         MODES["baby"]["qsiprep"] = LOCAL_QSIPREP_DIR
     elif EC2_QSIRECON_DIR.is_dir():
         QSIRECON_DIR = EC2_QSIRECON_DIR
-        MODES["mom"]["qsiprep"] = EC2_QSIPREP_DIR
-        MODES["baby"]["qsiprep"] = EC2_QSIPREP_DIR
+        MODES["mom"]["qsiprep"] = EC2_QSIPREP_MOMS_DIR
+        MODES["baby"]["qsiprep"] = EC2_QSIPREP_BABIES_DIR
 
     if args.tract_set == "all" or args.all_bundles:
         COLLECT_ALL_BUNDLES = True

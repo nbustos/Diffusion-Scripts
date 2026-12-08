@@ -56,7 +56,8 @@ python3 qc_qsirecon_bundles.py \
 The EC2 preset points to:
 
 - QSIRecon: `/Marshlab/data/COMBO/derivatives/qsirecon1.0.0`
-- QSIPrep: `/Marshlab/data/COMBO/derivatives/qsiprep1.0.0`
+- QSIPrep babies: `/Marshlab/data/COMBO/derivatives/qsiprep1.0.0`
+- QSIPrep moms: `/MRI_Projects/marscombo/derivatives/qsiprep1.0.0`
 
 Use `--mode mom` for moms. `--tract-set all` produces
 `RECON_RESULTS_ALL`; `--tract-set default` produces
