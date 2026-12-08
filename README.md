@@ -4,9 +4,61 @@ Scripts for diffusion MRI processing.
 
 - `combo_qsirecon.py` - QSIRecon combo script
 - `combo_qsiprep.py` - interactive QSIPrep 1.0.0 launcher for COMBO moms and babies
-- `qc_qsirecon_bundles.py` - QC of QSIRecon DSI Studio bundles (`--mode mom|baby`)
+- `qc_qsirecon_bundles.py` - QC of QSIRecon DSI Studio bundles (`--mode mom|baby`); after QC it writes an Excel workbook containing QC summaries, bundle QC, source inventory, and collated QSIRecon data tables
 - `anx_cbt_tractography.py` - extract bilateral MRtrix Uncinate Fasciculus
   streamlines from each subject's `sift_1mio.tck`
+
+## QSIRecon bundle QC and table collation
+
+Run the QC for a cohort. By default, output collection and Excel collation are
+limited to the configured bilateral tract subset (the left/right sides of:
+Extreme Capsule, Inferior Longitudinal Fasciculus, Uncinate Fasciculus,
+Arcuate Fasciculus, Middle Longitudinal Fasciculus, Inferior Fronto-Occipital
+Fasciculus, Medial Forebrain Bundle, and Corticostriatal Tract):
+
+```bash
+python3 qc_qsirecon_bundles.py --mode baby
+```
+
+After the CSV and figure outputs are generated, the script creates
+`qsirecon_qc_and_tables_<mode>.xlsx` in the QC output directory. Its sheets
+contain session QC, per-bundle QC, a source-file inventory, and one collated
+sheet per QSIRecon table type. It also adds a `QSIPrep Image QC` sheet from
+the matching `*desc-image_qc.tsv` files. Only the subject/session pairs
+processed by that QC run are included. Use `--excel-output /path/report.xlsx` to override the
+workbook location or `--no-excel` to omit Excel output. Use `--all-bundles`
+to restore the complete-bundle export, or `--tracts Uncinate Arcuate` to
+replace the default allowlist with custom bundle-name substrings.
+
+Output folders and workbook names use `RECON_RESULTS_<SUFFIX>`:
+
+- `RECON_RESULTS_ALL` for `--all-bundles`
+- `RECON_RESULTS_DEFAULT` for the built-in bilateral tract selection
+- `RECON_RESULTS_UF` when the tract selection is uncinate-fasciculus only
+
+The cohort is added as the final folder/workbook segment, for example:
+`RECON_RESULTS_DEFAULT/baby/RECON_RESULTS_DEFAULT_baby.xlsx`.
+
+### EC2 UF run
+
+Use the EC2 path preset and the named UF tract set:
+
+```bash
+python3 qc_qsirecon_bundles.py \
+  --environment ec2 \
+  --tract-set uf \
+  --mode baby
+```
+
+The EC2 preset points to:
+
+- QSIRecon: `/Marshlab/data/COMBO/derivatives/qsirecon1.0.0`
+- QSIPrep: `/Marshlab/data/COMBO/derivatives/qsiprep1.0.0`
+
+Use `--mode mom` for moms. `--tract-set all` produces
+`RECON_RESULTS_ALL`; `--tract-set default` produces
+`RECON_RESULTS_DEFAULT`. Explicit `--qsirecon-dir` or `--qsiprep-dir`
+values override the environment preset.
 
 ## ANX-CBT uncinate tractography
 

@@ -1,7 +1,7 @@
 # qc_qsirecon_bundles.py - QC of QSIRecon DSI Studio bundles (MRtrix .tck.gz) for the COMBO cohorts. Run with --mode mom or --mode baby.
 # Moms: space-ACPC bundles on the ACPC QSIPrep T1w. Babies: space-ACPC bundles on the ACPC QSIPrep T2w (T1w if present). Both use the ACPC brain mask.
 # Per subject/session: streamline counts (read from .tck headers), fraction of streamline points outside the brain mask, and a PNG of bundle density on the anatomy.
-# Flags empty bundles, bundles missing relative to the rest of the cohort, and bundles outside the brain mask. Writes CSVs + PNGs to a separate QC folder (inputs are read-only).
+# Flags empty bundles, bundles missing relative to the rest of the cohort, and bundles outside the brain mask. By default, QC and Excel collection are limited to a bilateral subset of requested tracts. Writes CSVs + PNGs and collates QC plus QSIRecon tables into an Excel workbook (inputs are read-only).
 # Visual check: --view SUBJECT opens that subject's anatomy + mask + bundles in MRtrix mrview. Usage: python3 qc_qsirecon_bundles.py --mode mom [--subjects 1755138P R1762041 ...] [--out DIR] [--limit N]; needs numpy, nibabel, matplotlib (no MRtrix needed).
 
 
@@ -15,6 +15,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from collections import defaultdict
 
 import numpy as np
 import nibabel as nib
@@ -46,6 +47,58 @@ if LOCAL_ZI.is_dir():
 KEY_BUNDLES = ["CorpusCallosum", "ArcuateFasciculus", "CorticospinalTract", "OpticRadiation", "InferiorFrontoOccipital", "Cingulum", "UncinateFasciculus"]
 EXTRA_BUNDLE_DIRS = ["UF_L", "UF_R"]  # extra derivatives/ folders holding flat <sub>_<ses>_..._bundle-*.tck.gz files (uncinate)
 MAX_OUTSIDE_MASK = 0.10  # flag a bundle if more than this fraction of its points fall outside the brain mask (a starting guess)
+
+DEFAULT_TRACTS = [
+    "Association_ExtremeCapsule",
+    "Association_InferiorLongitudinalFasciculus",
+    "Association_UncinateFasciculus",
+    "Association_ArcuateFasciculus",
+    "Association_MiddleLongitudinalFasciculus",
+    "Association_InferiorFrontoOccipitalFasciculus",
+    "ProjectionBrainstem_MedialForebrainBundle",
+    "ProjectionBasalGanglia_CorticostriatalTract",
+]
+UF_TRACTS = [
+    "Association_UncinateFasciculus",
+]
+EC2_QSIRECON_DIR = Path("/Marshlab/data/COMBO/derivatives/qsirecon1.0.0")
+EC2_QSIPREP_DIR = Path("/Marshlab/data/COMBO/derivatives/qsiprep1.0.0")
+LOCAL_QSIRECON_DIR = Path("/Volumes/Synology/1_current_projects/COMBO_8105/5_Data/marscombo_scan_data/marscombo/derivatives/qsirecon1.0.0")
+LOCAL_QSIPREP_DIR = Path("/Volumes/Synology/1_current_projects/COMBO_8105/5_Data/marscombo_scan_data/marscombo/derivatives/qsiprep1.0.0")
+COLLECT_ALL_BUNDLES = False
+COLLECT_TRACTS = list(DEFAULT_TRACTS)
+
+def normalize_bundle_name(name):
+    return re.sub(r"[^a-z0-9]", "", str(name).lower())
+
+def result_output_name(args):
+    if getattr(args, "tract_set", None) == "all" or args.all_bundles:
+        return "RECON_RESULTS_ALL"
+    if getattr(args, "tract_set", None) == "uf":
+        return "RECON_RESULTS_UF"
+    if args.tracts is not None:
+        normalized = [normalize_bundle_name(tract) for tract in args.tracts]
+        if normalized and all("uncinate" in tract for tract in normalized):
+            return "RECON_RESULTS_UF"
+    return "RECON_RESULTS_DEFAULT"
+
+def bundle_is_selected(name):
+    if COLLECT_ALL_BUNDLES:
+        return True
+    normalized = normalize_bundle_name(name)
+    for tract in COLLECT_TRACTS:
+        requested = normalize_bundle_name(tract)
+        if normalized == requested:
+            return True
+        if requested.endswith(("l", "r")):
+            prefix = requested[:-1]
+            if normalized.startswith(prefix) and normalized[len(prefix):] in ("l", "r"):
+                return True
+            if normalized == prefix:
+                return True
+        elif requested in normalized:
+            return True
+    return False
 
 def tck_count(path):
     """Streamline count from the .tck(.gz) text header (no need to read the streamlines)."""
@@ -122,7 +175,13 @@ def find_bundle_files(mode, sub, ses, dwi_dir):
     for extra in ([] if FLAT_BUNDLES_DIR else EXTRA_BUNDLE_DIRS):
         for f in (QSIRECON_DIR / "derivatives" / extra).rglob(f"{sub}_{ses}*" + pattern):
             files.setdefault(f.name, f)  # a file also present under qsirecon-DSIStudio is used from there
-    return [files[k] for k in sorted(files)]
+    selected = []
+    for k in sorted(files):
+        match = re.search(r"_bundle-(.+)_streamlines\.tck\.gz$", k)
+        name = match.group(1) if match else k
+        if bundle_is_selected(name):
+            selected.append(files[k])
+    return selected
 
 def find_anat_and_mask(mode, sub, ses):
     cfg = MODES[mode]
@@ -251,11 +310,320 @@ def write_csv(path, rows, fields):
         w.writeheader()
         w.writerows(rows)
 
+def table_type(path):
+    """Stable table type with the BIDS subject/session prefix removed."""
+    stem = path.name.removesuffix(".csv").removesuffix(".tsv")
+    return re.sub(r"^sub-[^_]+_ses-[^_]+_", "", stem) or stem
+
+def read_qsirecon_table(path):
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        rows = list(csv.DictReader(f, delimiter="\t" if path.suffix == ".tsv" else ","))
+    fields = list(rows[0]) if rows else []
+    return fields, rows
+
+def read_qsiprep_image_qc(qsiprep_dir, sessions):
+    """Collate one row per requested QSIPrep session from *desc-image_qc.tsv."""
+    rows = []
+    inventory = []
+    fields = []
+    wanted = set(sessions)
+
+    for sub, ses in sorted(wanted):
+        session_dir = qsiprep_dir / sub / ses
+        candidates = []
+        if session_dir.is_dir():
+            candidates = sorted(session_dir.rglob("*desc-image_qc.tsv"))
+        if not candidates:
+            candidates = sorted(qsiprep_dir.rglob(f"{sub}_{ses}_desc-image_qc.tsv"))
+            candidates += sorted(qsiprep_dir.rglob(f"{sub}_{ses}_*desc-image_qc.tsv"))
+
+        candidates = sorted(set(candidates))
+        acpc_candidates = [path for path in candidates if "space-ACPC" in path.name]
+        if acpc_candidates:
+            candidates = acpc_candidates
+
+        if not candidates:
+            inventory.append({
+                "subject": sub,
+                "session": ses,
+                "source_file": "",
+                "source_path": "",
+                "rows": 0,
+                "columns": 0,
+                "status": "NO_IMAGE_QC",
+            })
+
+        for path in candidates:
+            try:
+                table_fields, table_rows = read_qsirecon_table(path)
+            except Exception as exc:
+                inventory.append({
+                    "subject": sub,
+                    "session": ses,
+                    "source_file": path.name,
+                    "source_path": str(path),
+                    "rows": 0,
+                    "columns": 0,
+                    "status": f"READ_ERROR:{type(exc).__name__}",
+                })
+                continue
+            for field in table_fields:
+                if field not in fields:
+                    fields.append(field)
+            for row in table_rows:
+                rows.append({
+                    **row,
+                    "subject": sub,
+                    "session": ses,
+                    "source_file": path.name,
+                    "source_path": str(path),
+                })
+            inventory.append({
+                "subject": sub,
+                "session": ses,
+                "source_file": path.name,
+                "source_path": str(path),
+                "rows": len(table_rows),
+                "columns": len(table_fields),
+                "status": "FOUND",
+            })
+    return fields, rows, inventory
+
+def excel_sheet_name(label, used):
+    clean = re.sub(r"[^A-Za-z0-9_ -]", "_", label)
+    clean = clean[:31] or "Table"
+    candidate = clean
+    index = 2
+    while candidate in used:
+        suffix = f"_{index}"
+        candidate = f"{clean[:31-len(suffix)]}{suffix}"
+        index += 1
+    used.add(candidate)
+    return candidate
+
+def add_excel_sheet(workbook, title, fields, rows, provenance_fields=None, filter_qc=False):
+    ws = workbook.create_sheet(title)
+    columns = list(fields)
+    if provenance_fields:
+        columns = list(provenance_fields) + columns
+    ws.append(columns)
+    for row in rows:
+        ws.append([row.get(column, "") for column in columns])
+    if not rows:
+        ws.sheet_state = "visible"
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+    ws.row_dimensions[1].height = 30
+    from openpyxl.styles import Font, PatternFill
+    for cell in ws[1]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="1F4E78")
+    return ws
+
+def write_excel_report(out_path, summaries, bundle_rows, sessions, mode):
+    """Collate QC, QSIPrep image QC, and matching QSIRecon CSV/TSV tables."""
+    try:
+        from openpyxl import Workbook
+        from openpyxl.utils import get_column_letter
+    except ImportError as exc:
+        raise RuntimeError(
+            "Excel export requires openpyxl. Install it with 'python3 -m pip install openpyxl' "
+            "or rerun with --no-excel."
+        ) from exc
+
+    wanted = set(sessions)
+    grouped = defaultdict(list)
+    inventory = []
+    qsiprep_dir = MODES[mode]["qsiprep"]
+    qsiprep_fields, qsiprep_rows, qsiprep_inventory = read_qsiprep_image_qc(
+        qsiprep_dir,
+        wanted,
+    )
+    paths = sorted(
+        p for p in (QSIRECON_DIR / "derivatives").rglob("*")
+        if p.is_file() and p.suffix in {".csv", ".tsv"}
+    )
+    for path in paths:
+        match = re.search(r"(sub-[^/]+)/(ses-[^/]+)/", path.as_posix())
+        if not match or (match.group(1), match.group(2)) not in wanted:
+            continue
+        fields, rows = read_qsirecon_table(path)
+        derivative = path.relative_to(QSIRECON_DIR / "derivatives").parts[0]
+        enriched = []
+        for row in rows:
+            bundle_name = next(
+                (row[field] for field in ("bundle_name", "bundle") if row.get(field) not in (None, "")),
+                "",
+            )
+            if bundle_name and not bundle_is_selected(bundle_name):
+                continue
+            enriched.append({
+                **row,
+                "source_derivative": derivative,
+                "source_file": path.name,
+            })
+        kind = table_type(path)
+        grouped[kind].extend(enriched)
+        inventory.append({
+            "table_type": kind,
+            "subject": match.group(1),
+            "session": match.group(2),
+            "source_derivative": derivative,
+            "source_file": path.name,
+            "rows": len(rows),
+            "source_path": str(path),
+            "columns": len(fields),
+        })
+
+    for item in qsiprep_inventory:
+        inventory.append({
+            "table_type": "QSIPrep desc-image_qc",
+            "subject": item["subject"],
+            "session": item["session"],
+            "source_derivative": "qsiprep",
+            "source_file": item["source_file"],
+            "rows": item["rows"],
+            "source_path": item["source_path"],
+            "columns": item["columns"],
+            "status": item["status"],
+        })
+
+    workbook = Workbook()
+    workbook.remove(workbook.active)
+    used_names = set()
+    readme_rows = [
+        {
+            "Sheet": "README",
+            "Data Source": "Generated by qc_qsirecon_bundles.py",
+            "Description": "Workbook guide. Describes the contents, source, and unit of observation for every sheet.",
+        },
+        {
+            "Sheet": "QC Summary",
+            "Data Source": "Computed from QSIRecon bundle discovery and QSIPrep ACPC anatomy/masks",
+            "Description": "One row per processed subject/session. Reports bundle count, total streamline count, anatomy/mask paths, and QC flags.",
+        },
+        {
+            "Sheet": "QC Bundles",
+            "Data Source": "Calculated from .tck.gz bundle TCK headers and streamlines",
+            "Description": "One row per selected bundle per subject/session. Reports streamline count and fraction of points outside the brain mask.",
+        },
+        {
+            "Sheet": "QSIPrep Image QC",
+            "Data Source": "QSIPrep *desc-image_qc.tsv files",
+            "Description": "One row per matching QSIPrep subject/session. Includes motion, image quality, bad-slice, diffusion, registration, CNR, and source-file fields.",
+        },
+        {
+            "Sheet": "Source Inventory",
+            "Data Source": "QSIRecon table discovery and QSIPrep image-QC discovery",
+            "Description": "One row per source file or missing/failed source lookup. Lists derivative, subject, session, path, row count, column count, and status.",
+        },
+        {
+            "Sheet": "QSIRecon table sheets",
+            "Data Source": "QSIRecon derivatives under qsirecon-*, filtered to processed subject/session pairs",
+            "Description": "Data are separated by table type. Rows are preserved from the source TSV/CSV; bundle-oriented data are filtered to the default or custom tract allowlist.",
+        },
+    ]
+    readme_rows.extend([
+        {
+            "Sheet": "Tract selection",
+            "Data Source": "DEFAULT_TRACTS in qc_qsirecon_bundles.py",
+            "Description": "Default: bilateral Association Extreme Capsule, Inferior Longitudinal Fasciculus, Uncinate, Arcuate, Middle Longitudinal Fasciculus, Inferior Fronto-Occipital Fasciculus, Medial Forebrain Bundle, and Corticostriatal Tract.",
+        },
+        {
+            "Sheet": "QC settings",
+            "Data Source": "qc_qsirecon_bundles.py",
+            "Description": "Bundles use ACPC space. Outside-mask flags occur above 10% of streamline points outside the brain mask. Missing-bundle flags compare a session against bundles found in at least half of the processed cohort.",
+        },
+    ])
+    add_excel_sheet(
+        workbook,
+        excel_sheet_name("README", used_names),
+        ["Sheet", "Data Source", "Description"],
+        readme_rows,
+    )
+    summary_fields = [
+        "subject", "session", "space", "n_bundles", "total_streamlines",
+        "anat", "mask", "flags", "missing_vs_cohort",
+    ]
+    add_excel_sheet(
+        workbook,
+        excel_sheet_name("QC Summary", used_names),
+        summary_fields,
+        summaries,
+    )
+    add_excel_sheet(
+        workbook,
+        excel_sheet_name("QC Bundles", used_names),
+        ["subject", "session", "bundle", "n_streamlines", "frac_outside_mask"],
+        bundle_rows,
+    )
+    if qsiprep_fields:
+        qsiprep_fields_with_provenance = [
+            field for field in qsiprep_fields
+            if field not in {"subject", "session", "source_file", "source_path"}
+        ]
+        add_excel_sheet(
+            workbook,
+            excel_sheet_name("QSIPrep Image QC", used_names),
+            qsiprep_fields_with_provenance,
+            qsiprep_rows,
+            provenance_fields=["subject", "session", "source_file", "source_path"],
+        )
+
+    inventory_fields = [
+        "table_type", "subject", "session", "source_derivative",
+        "source_file", "rows", "source_path", "columns", "status",
+    ]
+    add_excel_sheet(
+        workbook,
+        excel_sheet_name("Source Inventory", used_names),
+        inventory_fields,
+        inventory,
+    )
+
+    for kind in sorted(grouped):
+        rows = grouped[kind]
+        fields = []
+        for row in rows:
+            for field in row:
+                if field not in {"source_derivative", "source_file"} and field not in fields:
+                    fields.append(field)
+        add_excel_sheet(
+            workbook,
+            excel_sheet_name(kind, used_names),
+            fields,
+            rows,
+            provenance_fields=["source_derivative", "source_file"],
+        )
+
+    for ws in workbook.worksheets:
+        for column_cells in ws.columns:
+            width = min(
+                max(len(str(cell.value or "")) for cell in column_cells) + 2,
+                50,
+            )
+            ws.column_dimensions[get_column_letter(column_cells[0].column)].width = max(width, 10)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    workbook.save(out_path)
+    total_rows = sum(len(rows) for rows in grouped.values())
+    print(
+        f"[EXCEL] {len(grouped)} QSIRecon table types, {len(qsiprep_rows)} QSIPrep QC rows, "
+        f"{total_rows} QSIRecon data rows\n"
+        f"  -> {out_path}"
+    )
+
 def main():
     ap = argparse.ArgumentParser(description="QC QSIRecon DSI Studio bundles (.tck.gz) over the QSIPrep anatomy.")
+    ap.add_argument(
+        "--environment",
+        choices=["auto", "local", "ec2"],
+        default="auto",
+        help="data layout preset: auto-detect, local Synology, or EC2 paths",
+    )
     ap.add_argument("--mode", choices=MODES, help="mom or baby (both use space-ACPC bundles); optional with --view, where it is guessed from the ID (...P = mom)")
     ap.add_argument("--subjects", nargs="*", help="subject IDs (with or without 'sub-'); default: every subject of this cohort found in the outputs")
-    ap.add_argument("--out", type=Path, default=DEFAULT_OUT, help=f"QC output root (default {DEFAULT_OUT})")
+    ap.add_argument("--out", type=Path, default=DEFAULT_OUT, help=f"QC output root (default {DEFAULT_OUT}; results use RECON_RESULTS_<ALL|DEFAULT|UF>)")
     ap.add_argument("--qsirecon-dir", type=Path, help=f"QSIRecon output root containing derivatives/ (default {OUTPUT_DERIVATIVES_DIR})")
     ap.add_argument("--bundles-dir", type=Path, help="flat folder of <sub>_<ses>_*_bundle-*.tck.gz files (e.g. ZI/bundles); replaces the QSIRecon tree")
     ap.add_argument("--qsiprep-dir", type=Path, help="QSIPrep output root (or a folder with the synced sub-*/anat files) holding the ACPC anatomy + brain mask")
@@ -268,9 +636,53 @@ def main():
     ap.add_argument("--motion-dir", type=Path, default=LOCAL_ZI / "motion", help="with --collate: folder of *desc-image_qc.tsv files (default: ZI/motion)")
     ap.add_argument("--limit", type=int, help="only QC the first N sessions (for testing)")
     ap.add_argument("--key-bundles", nargs="*", default=KEY_BUNDLES, help="bundle-name substrings to show as their own figure rows")
+    ap.add_argument("--excel-output", type=Path, help="custom workbook path; default is under the QC output folder")
+    ap.add_argument("--no-excel", action="store_true", help="skip the combined Excel workbook")
+    ap.add_argument(
+        "--tracts",
+        nargs="*",
+        default=None,
+        help="bundle-name substrings to collect instead of the default bilateral subset",
+    )
+    ap.add_argument("--all-bundles", action="store_true", help="disable the default tract allowlist and collect every bundle")
+    ap.add_argument(
+        "--tract-set",
+        choices=["default", "uf", "all"],
+        default=None,
+        help="named tract preset: default bilateral subset, UF bilateral uncinate, or all bundles",
+    )
     args = ap.parse_args()
 
-    global QSIRECON_DIR, FLAT_BUNDLES_DIR
+    global QSIRECON_DIR, FLAT_BUNDLES_DIR, COLLECT_ALL_BUNDLES, COLLECT_TRACTS
+    if args.environment == "ec2":
+        QSIRECON_DIR = EC2_QSIRECON_DIR
+        MODES["mom"]["qsiprep"] = EC2_QSIPREP_DIR
+        MODES["baby"]["qsiprep"] = EC2_QSIPREP_DIR
+    elif args.environment == "local":
+        QSIRECON_DIR = LOCAL_QSIRECON_DIR
+        MODES["mom"]["qsiprep"] = LOCAL_QSIPREP_DIR
+        MODES["baby"]["qsiprep"] = LOCAL_QSIPREP_DIR
+    elif LOCAL_QSIRECON_DIR.is_dir():
+        QSIRECON_DIR = LOCAL_QSIRECON_DIR
+        MODES["mom"]["qsiprep"] = LOCAL_QSIPREP_DIR
+        MODES["baby"]["qsiprep"] = LOCAL_QSIPREP_DIR
+    elif EC2_QSIRECON_DIR.is_dir():
+        QSIRECON_DIR = EC2_QSIRECON_DIR
+        MODES["mom"]["qsiprep"] = EC2_QSIPREP_DIR
+        MODES["baby"]["qsiprep"] = EC2_QSIPREP_DIR
+
+    if args.tract_set == "all" or args.all_bundles:
+        COLLECT_ALL_BUNDLES = True
+        COLLECT_TRACTS = list(DEFAULT_TRACTS)
+    elif args.tract_set == "uf":
+        COLLECT_ALL_BUNDLES = False
+        COLLECT_TRACTS = list(UF_TRACTS)
+    elif args.tract_set == "default":
+        COLLECT_ALL_BUNDLES = False
+        COLLECT_TRACTS = list(DEFAULT_TRACTS)
+    else:
+        COLLECT_ALL_BUNDLES = args.all_bundles
+        COLLECT_TRACTS = list(args.tracts) if args.tracts is not None else list(DEFAULT_TRACTS)
     if args.collate:
         collate_motion(args.motion_dir, args.out / "motion_qc_metrics.csv")
         return
@@ -282,6 +694,10 @@ def main():
     if args.bundles_dir: FLAT_BUNDLES_DIR = args.bundles_dir
     elif args.qsirecon_dir: FLAT_BUNDLES_DIR = None  # an explicit QSIRecon tree overrides the local flat-folder default
     if args.qsiprep_dir: cfg["qsiprep"] = args.qsiprep_dir
+    print(
+        f"[ENV] qsirecon={QSIRECON_DIR} | qsiprep={cfg['qsiprep']} "
+        f"| tract_set={'all' if COLLECT_ALL_BUNDLES else ('uf' if COLLECT_TRACTS == UF_TRACTS else 'default/custom')}"
+    )
     if args.view:
         view_in_mrview(args.mode, args.view if args.view.startswith("sub-") else f"sub-{args.view}", args.session, args.only, args.dry_run, args.mask_opacity)
         return
@@ -304,13 +720,15 @@ def main():
                 print(f"  {sub}: no ses-*/dwi folder")
             jobs += [(sub, d.name, d / "dwi") for d in sessions]
 
-    out_dir = args.out / f"qsirecon_bundles_{args.mode}"
+    result_name = result_output_name(args)
+    out_dir = args.out / result_name / args.mode
     fig_dir = out_dir / "figures"
     fig_dir.mkdir(parents=True, exist_ok=True)
     print(f"[QC] mode={args.mode} | space={cfg['space']} | {len(subs)} subjects, {len(jobs)} sessions | output: {out_dir}")
 
     bundle_rows, names_by_session = [], {}
-    for sub, ses, dwi_dir in jobs[:args.limit]:
+    processed_sessions = jobs[:args.limit]
+    for sub, ses, dwi_dir in processed_sessions:
         print(f"  {sub} {ses} ...", flush=True)
         s, b, names = qc_session(args.mode, sub, ses, dwi_dir, fig_dir, args.key_bundles)
         summaries.append(s); bundle_rows += b; names_by_session[(sub, ses)] = names
@@ -330,6 +748,18 @@ def main():
     print(f"Sessions QC'd: {len(summaries)} | Flagged: {len(flagged)}")
     for s in flagged: print(f"  {s['subject']} {s['session']}: {s['flags']}")
     print(f"Results: {out_dir}")
+    if not args.no_excel:
+        workbook_path = args.excel_output or (out_dir / f"{result_name}_{args.mode}.xlsx")
+        try:
+            write_excel_report(
+                workbook_path,
+                summaries,
+                bundle_rows,
+                {(sub, ses) for sub, ses, _ in processed_sessions},
+                args.mode,
+            )
+        except RuntimeError as exc:
+            sys.exit(f"[ERROR] {exc}")
 
 if __name__ == "__main__":
     main()
