@@ -403,12 +403,25 @@ def excel_sheet_name(label, used):
 
 def add_excel_sheet(workbook, title, fields, rows, provenance_fields=None, filter_qc=False):
     ws = workbook.create_sheet(title)
-    columns = list(fields)
+    requested_columns = list(fields)
     if provenance_fields:
-        columns = list(provenance_fields) + columns
+        requested_columns = list(provenance_fields) + requested_columns
+    leading_columns = [] if title == "README" else ["subject", "session"]
+    columns = []
+    for column in leading_columns + requested_columns:
+        if column not in columns:
+            columns.append(column)
     ws.append(columns)
     for row in rows:
-        ws.append([row.get(column, "") for column in columns])
+        values = []
+        for column in columns:
+            value = row.get(column, "")
+            if column == "subject" and value == "":
+                value = row.get("subject_id", "")
+            elif column == "session" and value == "":
+                value = row.get("session_id", "")
+            values.append(value)
+        ws.append(values)
     if not rows:
         ws.sheet_state = "visible"
     ws.freeze_panes = "A2"
@@ -459,10 +472,17 @@ def write_excel_report(out_path, summaries, bundle_rows, sessions, mode):
                 continue
             enriched.append({
                 **row,
+                "subject": match.group(1),
+                "session": match.group(2),
                 "source_derivative": derivative,
                 "source_file": path.name,
             })
         kind = table_type(path)
+        if (
+            derivative == "qsirecon-TORTOISE_model-MAPMRI"
+            and path.name.endswith("bundles-DSIStudio_scalarstats.tsv")
+        ):
+            kind = "MAPMRI Scalar Stats"
         grouped[kind].extend(enriched)
         inventory.append({
             "table_type": kind,
@@ -521,6 +541,11 @@ def write_excel_report(out_path, summaries, bundle_rows, sessions, mode):
             "Sheet": "QSIRecon table sheets",
             "Data Source": "QSIRecon derivatives under qsirecon-*, filtered to processed subject/session pairs",
             "Description": "Data are separated by table type. Rows are preserved from the source TSV/CSV; bundle-oriented data are filtered to the default or custom tract allowlist.",
+        },
+        {
+            "Sheet": "MAPMRI Scalar Stats",
+            "Data Source": "qsirecon-TORTOISE_model-MAPMRI/*/dwi/*_space-ACPC_bundles-DSIStudio_scalarstats.tsv",
+            "Description": "One row per MAPMRI scalar statistic for each selected bundle and processed subject/session.",
         },
     ]
     readme_rows.extend([

@@ -25,7 +25,10 @@ After the CSV and figure outputs are generated, the script creates
 contain session QC, per-bundle QC, a source-file inventory, and one collated
 sheet per QSIRecon table type. It also adds a `QSIPrep Image QC` sheet from
 the matching `*desc-image_qc.tsv` files. Only the subject/session pairs
-processed by that QC run are included. Use `--excel-output /path/report.xlsx` to override the
+processed by that QC run are included. TORTOISE MAPMRI
+`*_space-ACPC_bundles-DSIStudio_scalarstats.tsv` files receive a dedicated
+`MAPMRI Scalar Stats` sheet. Every workbook sheet starts with normalized
+`subject` and `session` columns. Use `--excel-output /path/report.xlsx` to override the
 workbook location or `--no-excel` to omit Excel output. Use `--all-bundles`
 to restore the complete-bundle export, or `--tracts Uncinate Arcuate` to
 replace the default allowlist with custom bundle-name substrings.
