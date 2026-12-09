@@ -312,7 +312,13 @@ def write_csv(path, rows, fields):
         w.writerows(rows)
 
 def table_type(path):
-    """Stable table type with the BIDS subject/session prefix removed."""
+    """Canonical output family, independent of acquisition/run/space entities."""
+    if path.name.endswith("bundles-DSIStudio_scalarstats.tsv"):
+        return "DSIStudio Scalar Stats"
+    if path.name.endswith("bundles-DSIStudio_tdistats.tsv"):
+        return "DSIStudio TDI Stats"
+    if path.name.endswith("model-gqi_bundlestats.csv"):
+        return "DSIStudio Bundle Stats"
     stem = path.name.removesuffix(".csv").removesuffix(".tsv")
     return re.sub(r"^sub-[^_]+_ses-[^_]+_", "", stem) or stem
 
@@ -335,25 +341,23 @@ def read_qsiprep_image_qc(qsiprep_dir, sessions):
         if session_dir.is_dir():
             candidates = sorted(session_dir.rglob("*desc-image_qc.tsv"))
         if not candidates:
-            candidates = sorted(qsiprep_dir.rglob(f"{sub}_{ses}_desc-image_qc.tsv"))
-            candidates += sorted(qsiprep_dir.rglob(f"{sub}_{ses}_*desc-image_qc.tsv"))
+            bids_id = sub.removeprefix("sub-")
+            alternate_ids = {
+                f"sub-{bids_id}",
+                f"sub-{bids_id.removesuffix('P')}",
+                f"sub-{bids_id}P",
+            }
+            for alternate_id in alternate_ids:
+                alternate_dir = qsiprep_dir / alternate_id
+                if alternate_dir.is_dir():
+                    candidates += sorted(alternate_dir.rglob("*desc-image_qc.tsv"))
 
         candidates = sorted(set(candidates))
         acpc_candidates = [path for path in candidates if "space-ACPC" in path.name]
         if acpc_candidates:
             candidates = acpc_candidates
 
-        if not candidates:
-            inventory.append({
-                "subject": sub,
-                "session": ses,
-                "source_file": "",
-                "source_path": "",
-                "rows": 0,
-                "columns": 0,
-                "status": "NO_IMAGE_QC",
-            })
-
+        found_rows = 0
         for path in candidates:
             try:
                 table_fields, table_rows = read_qsirecon_table(path)
@@ -368,26 +372,57 @@ def read_qsiprep_image_qc(qsiprep_dir, sessions):
                     "status": f"READ_ERROR:{type(exc).__name__}",
                 })
                 continue
+            matching_rows = [
+                row for row in table_rows
+                if (row.get("session_id") in (None, "", ses)
+                    and row.get("subject_id") in (
+                        None, "", sub,
+                        f"sub-{sub.removeprefix('sub-').removesuffix('P')}",
+                    ))
+            ]
+            if not matching_rows:
+                continue
             for field in table_fields:
                 if field not in fields:
                     fields.append(field)
-            for row in table_rows:
+            for row in matching_rows:
                 rows.append({
                     **row,
                     "subject": sub,
                     "session": ses,
                     "source_file": path.name,
                     "source_path": str(path),
+                    "image_qc_status": "FOUND",
                 })
+            found_rows += len(matching_rows)
             inventory.append({
                 "subject": sub,
                 "session": ses,
                 "source_file": path.name,
                 "source_path": str(path),
-                "rows": len(table_rows),
+                "rows": len(matching_rows),
                 "columns": len(table_fields),
                 "status": "FOUND",
             })
+        if not found_rows:
+            rows.append({
+                "subject": sub,
+                "session": ses,
+                "source_file": "",
+                "source_path": "",
+                "image_qc_status": "NO_IMAGE_QC",
+            })
+            inventory.append({
+                "subject": sub,
+                "session": ses,
+                "source_file": "",
+                "source_path": "",
+                "rows": 0,
+                "columns": 0,
+                "status": "NO_IMAGE_QC",
+            })
+    if "image_qc_status" not in fields:
+        fields.insert(0, "image_qc_status")
     return fields, rows, inventory
 
 def excel_sheet_name(label, used):
@@ -455,7 +490,9 @@ def write_excel_report(out_path, summaries, bundle_rows, sessions, mode):
     )
     paths = sorted(
         p for p in (QSIRECON_DIR / "derivatives").rglob("*")
-        if p.is_file() and p.suffix in {".csv", ".tsv"}
+        if p.is_file()
+        and p.suffix in {".csv", ".tsv"}
+        and "_space-ACPC_" in p.name
     )
     for path in paths:
         match = re.search(r"(sub-[^/]+)/(ses-[^/]+)/", path.as_posix())
@@ -531,7 +568,7 @@ def write_excel_report(out_path, summaries, bundle_rows, sessions, mode):
         {
             "Sheet": "QSIPrep Image QC",
             "Data Source": "QSIPrep *desc-image_qc.tsv files",
-            "Description": "One row per matching QSIPrep subject/session. Includes motion, image quality, bad-slice, diffusion, registration, CNR, and source-file fields.",
+            "Description": "One row per processed QSIPrep subject/session. Includes motion, image quality, bad-slice, diffusion, registration, CNR, and source-file fields. Missing files are retained with image_qc_status=NO_IMAGE_QC.",
         },
         {
             "Sheet": "Source Inventory",
@@ -541,7 +578,7 @@ def write_excel_report(out_path, summaries, bundle_rows, sessions, mode):
         {
             "Sheet": "QSIRecon table sheets",
             "Data Source": "QSIRecon derivatives under qsirecon-*, filtered to processed subject/session pairs",
-            "Description": "Data are separated by table type. Rows are preserved from the source TSV/CSV; bundle-oriented data are filtered to the default or custom tract allowlist.",
+            "Description": "Only ACPC-space data are included. Acquisition and run variants are merged into canonical Scalar Stats, TDI Stats, and Bundle Stats sheets while source_file provenance is preserved. Bundle rows use the selected tract allowlist.",
         },
         {
             "Sheet": "MAPMRI Scalar Stats",
@@ -588,6 +625,8 @@ def write_excel_report(out_path, summaries, bundle_rows, sessions, mode):
             field for field in qsiprep_fields
             if field not in {"subject", "session", "source_file", "source_path"}
         ]
+        if "image_qc_status" not in qsiprep_fields_with_provenance:
+            qsiprep_fields_with_provenance = ["image_qc_status"] + qsiprep_fields_with_provenance
         add_excel_sheet(
             workbook,
             excel_sheet_name("QSIPrep Image QC", used_names),

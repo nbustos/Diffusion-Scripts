@@ -29,7 +29,10 @@ processed by that QC run are included. TORTOISE MAPMRI
 `*_space-ACPC_bundles-DSIStudio_scalarstats.tsv` files receive a dedicated
 `MAPMRI Scalar Stats` sheet. Every workbook sheet starts with normalized
 `subject` and `session` columns. Use `--excel-output /path/report.xlsx` to override the
-workbook location or `--no-excel` to omit Excel output. Use `--all-bundles`
+workbook location or `--no-excel` to omit Excel output. Tables are restricted to
+ACPC space and BIDS acquisition/run filename variants are merged into canonical
+Scalar Stats, TDI Stats, and Bundle Stats sheets. Missing QSIPrep image-QC files
+remain visible as rows with `image_qc_status=NO_IMAGE_QC`. Use `--all-bundles`
 to restore the complete-bundle export, or `--tracts Uncinate Arcuate` to
 replace the default allowlist with custom bundle-name substrings.
 
